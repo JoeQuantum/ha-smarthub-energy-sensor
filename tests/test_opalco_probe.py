@@ -49,6 +49,19 @@ async def test_placeholder_is_not_a_login(monkeypatch, email, account):
     send.assert_not_awaited()
 
 
+@pytest.mark.parametrize("value", ["demo@example.invalid", "42", "example\n"])
+async def test_misconfigured_bindings_stop_before_login(monkeypatch, value):
+    monkeypatch.setenv("OPALCO_EMAIL", "demo@example.invalid")
+    monkeypatch.setenv("OPALCO_PASSWORD", value)
+    monkeypatch.setenv("OPALCO_ACCOUNT_ID", "42")
+    with (
+        patch.object(SmartHubAPI, "_send") as send,
+        pytest.raises(probe.ProbeInputError),
+    ):
+        await probe.run()
+    send.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "proxies,bypass", [({}, False), ({"https": "http://proxy.invalid"}, True)]
 )
@@ -84,3 +97,49 @@ async def test_proxy_used_for_login_and_reads(monkeypatch):
         "secured/user-data",
     ]
     assert all(call.kwargs["proxy"] == proxy for call in send.await_args_list)
+
+
+@pytest.mark.parametrize(
+    ("account", "responses", "calls", "message"),
+    [
+        ("placeholder", [], 0, "No request sent"),
+        ("42", [{"message": "private response"}], 1, "Sign-in could not be confirmed"),
+        (
+            "42",
+            [{"authorizationToken": "private token"}, []],
+            2,
+            "Could not select one supported active electricity location",
+        ),
+    ],
+)
+def test_cli_failure_stage_is_private(
+    monkeypatch, capsys, account, responses, calls, message
+):
+    monkeypatch.setenv("OPALCO_EMAIL", "private@example.invalid")
+    monkeypatch.setenv("OPALCO_PASSWORD", "private password")
+    monkeypatch.setenv("OPALCO_ACCOUNT_ID", account)
+    with (
+        patch.object(probe.sys, "argv", ["check_opalco"]),
+        patch.object(probe.logging, "disable"),
+        patch.object(probe.warnings, "simplefilter"),
+        patch.object(SmartHubAPI, "_send", side_effect=responses) as send,
+    ):
+        assert probe.main() == 2
+    assert send.await_count == calls
+    output = capsys.readouterr()
+    assert message in output.out and not output.err
+    assert "private@example" not in output.out
+    for secret in ("private password", "private token", "private response", account):
+        assert secret not in output.out
+
+
+@pytest.mark.parametrize(
+    "daily", [{}, {"meter_name": "different"}, {"meter_name": "a", "USAGE_RETURN": []}]
+)
+async def test_comparison_requires_matching_registers(daily, capsys):
+    api = AsyncMock()
+    api.get_service_locations.return_value = [object()]
+    api.get_energy_data.side_effect = [{"meter_name": "a"}, daily]
+    assert await probe.compare(api, probe.datetime.now(probe.ZONE)) == 2
+    output = capsys.readouterr().out
+    assert "Could not match" in output and "different" not in output

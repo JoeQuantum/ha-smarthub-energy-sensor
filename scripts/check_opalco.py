@@ -25,6 +25,10 @@ ZONE = ZoneInfo("America/Los_Angeles")
 HOST = "opalco.smarthub.coop"
 
 
+class ProbeInputError(SmartHubConfigError):
+    """Local credentials unavailable or invalid. No request has been made."""
+
+
 class ProbeClient(SmartHubAPI):
     """Use a trusted HTTPS proxy only for the standalone test when requested."""
 
@@ -39,20 +43,24 @@ def credentials(*, prompt=False):
     names = ("OPALCO_EMAIL", "OPALCO_PASSWORD", "OPALCO_ACCOUNT_ID", "OPALCO_TOTP")
     if not prompt and any(k in os.environ for k in names):
         values = [os.environ.get(k, "") for k in names]
+        # Catch a repeated secret binding before using an identifier as a password.
+        if len(set(values[:3])) != 3:
+            raise ProbeInputError
     elif sys.stdin.isatty():
         values = [
             getpass(k + (" (optional seed)" if k == names[-1] else "") + "> ")
             for k in names
         ]
     else:
-        raise SmartHubConfigError
+        raise ProbeInputError
     if (
         not all(values[:3])
         or "@" not in values[0]
+        or any("\n" in value or "\r" in value for value in values)
         or not values[2].isascii()
         or not values[2].isdigit()
     ):
-        raise SmartHubConfigError
+        raise ProbeInputError
     return values
 
 
@@ -65,6 +73,13 @@ async def compare(api, now):
     start = end - timedelta(days=3)
     hourly = await api.get_energy_data(locations[0], Aggregation.HOURLY, start, end)
     daily = await api.get_energy_data(locations[0], Aggregation.DAILY, start, end)
+    if (
+        hourly.get("meter_name") in (None, "")
+        or hourly["meter_name"] != daily.get("meter_name")
+        or ("USAGE_RETURN" in hourly) != ("USAGE_RETURN" in daily)
+    ):
+        print("Could not match the reported registers across resolutions.")
+        return 2
     groups = defaultdict(list)
     for point in hourly["USAGE"]:
         groups[point["reading_time"].date()].append(point["consumption"])
@@ -124,10 +139,20 @@ def main():
     logging.disable(logging.CRITICAL)
     try:
         return asyncio.run(run(prompt=args.prompt, use_env_proxy=args.use_env_proxy))
-    except SmartHubAuthenticationError:
-        print("Authorization denied. Check login and MFA privately.")
+    except ProbeInputError:
+        print(
+            "No request sent. Check that each private runtime binding supplies its "
+            "own value (email, password, numeric account) or use --prompt in a terminal."
+        )
+    except SmartHubAuthenticationError as err:
+        if err.status in (401, 403):
+            print("Authorization denied. Check login and MFA privately.")
+        else:
+            print(
+                "Sign-in could not be confirmed. Check credentials and MFA privately."
+            )
     except SmartHubConfigError:
-        print("Supply credentials securely and select one active electricity location.")
+        print("Could not select one supported active electricity location.")
     except SmartHubConnectionError:
         print("OPALCO could not be reached or returned an HTTP error.")
     except SmartHubDataError:

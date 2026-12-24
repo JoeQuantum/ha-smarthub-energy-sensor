@@ -18,7 +18,7 @@ The original 73 tests passed on HA 2026.10.0 and 2026.10.4 after pinning `hablue
 
 | Candidate check | Result |
 | --- | --- |
-| Pytest on HA 2026.10.0 and 2026.10.4 | 111 passed on each, including seven standalone probe tests. Helper versions 0.13.371 and 0.13.375 respectively. |
+| Pytest on HA 2026.10.0 and 2026.10.4 | 120 passed on each, including 16 standalone probe tests. Helper versions 0.13.371 and 0.13.375 respectively. |
 | Release script | All five tests passed. The isolated promotion input check accepts only numeric alpha tags. No release workflow was dispatched. |
 | Packaged component on HA 2026.10.0, 2026.11.1 and 2026.12.3 | Each passed setup via the user form, polling, state checks, delayed recovery, replay, correction, two HA boots, bearer renewal, reauthentication and unload. |
 | Recorder and Energy | SQLite persisted across boots. Hourly changes matched the synthetic local intervals. Daily changes matched both resolutions. HA's grid source schema and Energy preferences validator accepted the hourly statistic. No ambiguous cost statistic was written. |
@@ -41,11 +41,18 @@ The smoke script disables network sockets except local Unix sockets and removes 
 Public HTTPS connectivity to OPALCO was verified. The authenticated comparison and the live HA trial are pending. Prior portal observations alone cannot establish whether this candidate interprets intervals correctly.
 
 1. Use an isolated machine, the test environment above and a private terminal. Run `python -m scripts.check_opalco --prompt` from this checkout. Append `--use-env-proxy` if a trusted HTTPS proxy is required. This flag stops before prompting if no HTTPS proxy applies. The hidden prompts ignore existing credential variables. Leave the optional TOTP seed blank unless the account already uses supported authenticator MFA. For unattended tests, omit `--prompt` and provide protected runtime bindings named `OPALCO_EMAIL`, `OPALCO_PASSWORD`, `OPALCO_ACCOUNT_ID` and optionally `OPALCO_TOTP`. The client requires actual runtime values for form encoding, account matching and optional code generation. Network-only placeholders cannot supply all these inputs. Never put secrets in command arguments, shell history, source files, issues or chat.
-2. The check uses the fork's client against the fixed OPALCO tenant, reads one active electric location and requests three preceding Pacific calendar days. It prints counts, age of the last complete day and whether an explicitly denominated daily USD series passed validation. Exit 0 means identical coverage and daily differences within 0.005 kWh, a comparison threshold for this check. Exit 1 flags differences to examine, including independent rounding or delayed publication. Exit 2 means no conclusion. The check writes no utility data to disk and does not connect to HA.
+2. The check uses the fork's client against the fixed OPALCO tenant, reads one active electric location and requests three preceding Pacific calendar days. It prints counts, age of the last complete day and whether an explicitly denominated daily USD series passed validation. Exit 0 means matching import series identifiers, consistent return register presence, identical coverage and daily import differences within 0.005 kWh. Exit 1 flags differences to examine, including independent rounding or delayed publication. Exit 2 means no conclusion. The check writes no utility data to disk and does not connect to HA.
 3. Install the [candidate in disposable HA](README.md#install-in-a-disposable-instance). Compare several complete days with the portal's date-selected usage, including individual nonzero hours near midnight. Confirm whether each label marks interval start or end. Compare changes in cumulative sums, never the sum of cumulative values. Match the same dates, meter and direction. Unbilled usage may cover a different period.
 4. Check the first and last hours in Pacific time and verify both DST transitions if provider history is available. A repeated local hour must map to two distinct UTC hours. A shifted profile, unexplained difference or missing interval blocks deployment.
 5. Observe at least one late day through publication. Compare a second poll, a test restart and subsequent scheduled sign-in. Check the stale sensor, latest saved hour and sync flag. Verify corrections when naturally available. Never force a credential failure or change utility settings to exercise a test.
 6. Inspect the rendered Energy graph after restart. Verify that it uses only the hourly consumption statistic and the correct local date. Keep logs, screenshots and history private. Record only redacted pass or fail results. Follow the [rollback instructions](README.md#roll-back) if any history diverges.
+
+### Troubleshooting the private comparison
+
+- **No request sent** means local input validation failed. Check for missing fields, repeated runtime bindings, network placeholders and pasted line breaks. Use hidden terminal prompts if necessary.
+- **Sign-in could not be confirmed** means the client could not establish authorization. An HTTP 200 alone does not prove a successful sign-in. Check the supplied credentials and the portal's usual verification method privately before trying again. Avoid repeated attempts.
+- **Could not select one supported active electricity location** means the configured account and service metadata need review. Do not switch to an arbitrary account or pick the first location.
+- **Could not match the reported registers** means the hourly and daily reports cannot be compared safely. Verify the meter selection in the portal even if the totals look similar.
 
 ## Cost decision
 
