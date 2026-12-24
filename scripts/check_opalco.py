@@ -1,5 +1,6 @@
 """Opt-in live comparison. Read only. No Home Assistant instance or file output."""
 
+import argparse
 import asyncio
 import logging
 import os
@@ -9,6 +10,7 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from getpass import GetPassWarning, getpass
 from math import fsum, isclose
+from urllib.request import getproxies, proxy_bypass
 from zoneinfo import ZoneInfo
 
 from custom_components.smarthub.api import Aggregation, SmartHubAPI
@@ -23,10 +25,19 @@ ZONE = ZoneInfo("America/Los_Angeles")
 HOST = "opalco.smarthub.coop"
 
 
-def credentials():
+class ProbeClient(SmartHubAPI):
+    """Use a trusted HTTPS proxy only for the standalone test when requested."""
+
+    proxy: str | None = None
+
+    async def _send(self, method, path, **kwargs):
+        return await super()._send(method, path, proxy=self.proxy, **kwargs)
+
+
+def credentials(*, prompt=False):
     """No command-line secrets, echoed input, files or fallback to other accounts."""
     names = ("OPALCO_EMAIL", "OPALCO_PASSWORD", "OPALCO_ACCOUNT_ID", "OPALCO_TOTP")
-    if any(k in os.environ for k in names):
+    if not prompt and any(k in os.environ for k in names):
         values = [os.environ.get(k, "") for k in names]
     elif sys.stdin.isatty():
         values = [
@@ -35,7 +46,12 @@ def credentials():
         ]
     else:
         raise SmartHubConfigError
-    if not all(values[:3]) or not values[2].isascii() or not values[2].isdigit():
+    if (
+        not all(values[:3])
+        or "@" not in values[0]
+        or not values[2].isascii()
+        or not values[2].isdigit()
+    ):
         raise SmartHubConfigError
     return values
 
@@ -74,9 +90,16 @@ async def compare(api, now):
     return 0
 
 
-async def run():
-    email, password, account, seed = credentials()
-    api = SmartHubAPI(email, password, account, ZONE.key, seed, HOST)
+async def run(*, prompt=False, use_env_proxy=False):
+    proxy = None
+    if use_env_proxy:
+        # Avoid implicit .netrc authentication. Never silently bypass the proxy.
+        proxy = getproxies().get("https")
+        if not proxy or proxy_bypass(HOST):
+            raise SmartHubConnectionError
+    email, password, account, seed = credentials(prompt=prompt)
+    api = ProbeClient(email, password, account, ZONE.key, seed, HOST)
+    api.proxy = proxy
     try:
         return await compare(api, datetime.now(ZONE))
     finally:
@@ -85,10 +108,22 @@ async def run():
 
 def main():
     """Keep failures generic even if a remote exception contains private text."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--prompt",
+        action="store_true",
+        help="Ignore credential variables and prompt privately in a terminal.",
+    )
+    parser.add_argument(
+        "--use-env-proxy",
+        action="store_true",
+        help="Require the configured HTTPS proxy for this test.",
+    )
+    args = parser.parse_args()
     warnings.simplefilter("error", GetPassWarning)
     logging.disable(logging.CRITICAL)
     try:
-        return asyncio.run(run())
+        return asyncio.run(run(prompt=args.prompt, use_env_proxy=args.use_env_proxy))
     except SmartHubAuthenticationError:
         print("Authorization denied. Check login and MFA privately.")
     except SmartHubConfigError:
