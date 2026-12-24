@@ -15,6 +15,43 @@ def reject(reason):
     raise SmartHubDataError(reason)
 
 
+def join_fall_reports(first, second, split):
+    """Join two OPALCO ranges before resolving the two identical wall labels.
+
+    The caller validates the first report independently and parses the joined
+    data under the second report's scope. Only one forward register is verified.
+    """
+
+    def forward(data):
+        (block,) = (b for b in data["data"]["ELECTRIC"] if b.get("type") == "USAGE")
+        (meter,) = block["meters"]
+        (series,) = block["series"]
+        if (
+            meter["flowDirection"] != "FORWARD"
+            or meter["seriesId"] != series["name"]
+            or not isinstance(series["data"], list)
+            or not series["data"]
+        ):
+            reject("Unexpected fall register")
+        return block, series
+
+    try:
+        _, left = forward(first)
+        block, right = forward(second)
+        label = int(split.replace(tzinfo=UTC).timestamp() * 1000)
+        if (
+            left["name"] != right["name"]
+            or left["data"][-1]["x"] != label
+            or right["data"][0]["x"] != label
+        ):
+            reject("Mismatched fall reports")
+        # Preserve both real values, even when they happen to be equal.
+        series = {**right, "data": left["data"] + right["data"]}
+        return {**second, "data": {"ELECTRIC": [{**block, "series": [series]}]}}
+    except (AttributeError, TypeError, KeyError, ValueError):
+        raise SmartHubDataError("Malformed fall report") from None
+
+
 def _points(points, tz, mode, period, end=None):
     """Keep strict wire checks separate from the unwindowed parser used by callers."""
     by_hour = {}

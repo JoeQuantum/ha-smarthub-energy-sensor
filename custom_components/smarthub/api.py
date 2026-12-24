@@ -22,7 +22,7 @@ from .exceptions import (
 )
 from .exceptions import SmartHubError as SmartHubAPIError
 from .history import series_id, window
-from .readings import parse
+from .readings import join_fall_reports, parse
 from .utils import sanitize_host
 
 __all__ = ["Aggregation", "SmartHubAPI", "SmartHubAPIError", "SmartHubLocation"]
@@ -293,36 +293,86 @@ class SmartHubAPI:
             "startDateTime": int(start.timestamp() * 1000),
             "endDateTime": int(end.timestamp() * 1000),
         }
-        # Bound total elapsed time, including slow responses. Never log bodies.
+        split = None
+        if (
+            self.host == "opalco.smarthub.coop"
+            and self.timezone == "America/Los_Angeles"
+            and aggregation == Aggregation.HOURLY
+        ):
+            split = _pacific_fall_boundary(
+                start.astimezone(self.zone), end.astimezone(self.zone)
+            )
+
+        def validate(data):
+            if split is not None:
+                data = join_fall_reports(first, data, split)
+            result = self.parse_usage(
+                data,
+                aggregation.value,
+                location.id,
+                end=end if aggregation != Aggregation.MONTHLY else None,
+            )
+            if not result.get("USAGE"):
+                raise SmartHubDataError("Empty report")
+            if aggregation == Aggregation.MONTHLY:
+                return result
+            return window(result, start, end, aggregation)
+
+        # Both requests share a deadline. Never save one side on its own.
         try:
             async with asyncio.timeout(65):
-                for delay in (0, 3, 5, 8, 12, 15):
-                    if delay:
-                        await asyncio.sleep(delay)
-                    data = await self._request(
-                        "POST", "secured/utility-usage/poll", json=payload
-                    )
-                    if not isinstance(data, dict):
-                        raise SmartHubDataError("Invalid poll response")
-                    if data.get("status") == "COMPLETE":
-                        try:
-                            result = self.parse_usage(
-                                data,
-                                aggregation.value,
-                                location.id,
-                                end=end if aggregation != Aggregation.MONTHLY else None,
+                if split is not None:
+                    boundary = int(split.timestamp() * 1000)
+
+                    def validate_first(data):
+                        # Check scope and units before taking any data from this report.
+                        result = self.parse_usage(data, aggregation.value, location.id)
+                        if (
+                            not result.get("USAGE")
+                            or result["USAGE"][-1]["reading_time"].timestamp()
+                            != split.timestamp() - 3600
+                        ):
+                            raise SmartHubDataError(
+                                "Missing first occurrence of repeated hour"
                             )
-                        except SmartHubDataError:
-                            continue
-                        if result.get("USAGE"):
-                            if aggregation == Aggregation.MONTHLY:
-                                return result
-                            try:
-                                return window(result, start, end, aggregation)
-                            except SmartHubDataError:
-                                continue
-                    elif data.get("status") != "PENDING":
-                        raise SmartHubDataError("Unexpected report status")
+                        return data
+
+                    first = await self._poll(
+                        {**payload, "endDateTime": boundary}, validate_first
+                    )
+                    payload["startDateTime"] = boundary
+                return await self._poll(payload, validate)
         except TimeoutError:
-            pass
+            raise SmartHubDataError("Report timed out") from None
+
+    async def _poll(self, payload, validate):
+        """Wait for a usable response, including transient incomplete reports."""
+        for delay in (0, 3, 5, 8, 12, 15):
+            if delay:
+                await asyncio.sleep(delay)
+            data = await self._request(
+                "POST", "secured/utility-usage/poll", json=payload
+            )
+            if not isinstance(data, dict):
+                raise SmartHubDataError("Invalid poll response")
+            if data.get("status") == "COMPLETE":
+                try:
+                    return validate(data)
+                except SmartHubDataError:
+                    continue
+            elif data.get("status") != "PENDING":
+                raise SmartHubDataError("Unexpected report status")
         raise SmartHubDataError("No usable report within retry budget")
+
+
+def _pacific_fall_boundary(start: datetime, end: datetime) -> datetime | None:
+    """Find the second 01:00 within a short Pacific report window."""
+    candidate = start.replace(hour=1, minute=0, second=0, microsecond=0, fold=1)
+    while candidate.date() <= end.date():
+        if (
+            candidate.timestamp() - candidate.replace(fold=0).timestamp() == 3600
+            and start.timestamp() < candidate.timestamp() < end.timestamp()
+        ):
+            return candidate
+        candidate = (candidate + timedelta(days=1)).replace(fold=1)
+    return None

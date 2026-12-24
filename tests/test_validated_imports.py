@@ -160,7 +160,7 @@ def test_register_priority_and_ambiguous_meter():
         block["series"].append(
             {
                 "name": name,
-                "data": [dict(x=p["x"], y=-2) for p in block["series"][0]["data"]],
+                "data": [{"x": p["x"], "y": -2} for p in block["series"][0]["data"]],
             }
         )
     streams = read(body)
@@ -266,7 +266,7 @@ async def test_limited_totp_retry():
 def test_rebuild_refuses_to_rewind():
     rows = read(report())["USAGE"]
     stored = [
-        dict(start=p["reading_time"].timestamp(), state=1, sum=81 + i)
+        {"start": p["reading_time"].timestamp(), "state": 1, "sum": 81 + i}
         for i, p in enumerate(rows)
     ]
     assert rebuild(rows, stored, stored[-1]["start"])[-1]["sum"] == 104
@@ -836,3 +836,132 @@ async def test_monthly_expires_between_polls(hass):
         assert hass.states.get(entity).state == "unknown"
         assert await hass.config_entries.async_unload(entry.entry_id)
         timer.return_value.assert_called_once()
+
+
+FALL = datetime(2024, 11, 3, tzinfo=PACIFIC)
+SECOND = FALL.replace(hour=1, fold=1)
+
+
+@pytest.mark.parametrize("value", [1, 2])
+async def test_opalco_fall_split_recorder_replay_and_correction(hass, value):
+    """Adjacent reports each supply a real 01:00 with its own UTC instant."""
+    api = client()
+    api.host = "opalco.smarthub.coop"
+    start = FALL - DAY
+    end = FALL + 2 * DAY
+    first, second = report(start, 26), report(SECOND, 47)
+    second["data"]["ELECTRIC"][0]["series"][0]["data"][0]["y"] = value
+    boundary = int(SECOND.timestamp() * 1000)
+
+    async def poll(method, path, *, json):
+        assert (method, path) == ("POST", "secured/utility-usage/poll")
+        if json["startDateTime"] == int(start.timestamp() * 1000):
+            assert json["endDateTime"] == boundary
+            return first
+        assert json["startDateTime"] == boundary
+        assert json["endDateTime"] == int(end.timestamp() * 1000)
+        return second
+
+    api._request = AsyncMock(side_effect=poll)
+    for _ in range(2):
+        data = await api.get_energy_data(LOC, HOURLY, start, end)
+        rows = data["USAGE"]
+        assert len(rows) == 73
+        assert [r["reading_time"].fold for r in rows[25:27]] == [0, 1]
+        assert [r["consumption"] for r in rows[25:27]] == [1, value]
+        await store_report(hass, "42", LOC, HOURLY, data)
+    assert api._request.await_count == 4
+    # A correction applies only to the later occurrence. Do not drop the next day.
+    second["data"]["ELECTRIC"][0]["series"][0]["data"][0]["y"] = 3
+    corrected = await api.get_energy_data(LOC, HOURLY, start, end)
+    await store_report(hass, "42", LOC, HOURLY, corrected)
+    stat = series_id("42", LOC.id, HOURLY)
+    stats = await get_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        start.astimezone(UTC),
+        end.astimezone(UTC),
+        {stat},
+        "hour",
+        None,
+        {"sum", "change"},
+    )
+    saved = stats[stat]
+    assert [r["start"] for r in saved] == [
+        start.timestamp() + i * 3600 for i in range(73)
+    ]
+    assert [r["change"] for r in saved[25:27]] == [1, 3]
+    assert saved[-1]["sum"] == 75
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "first_scope",
+        "second_scope",
+        "meter",
+        "unit",
+        "missing_first",
+        "missing_second",
+        "overlap",
+        "direction",
+        "duplicate",
+        "malformed",
+    ],
+)
+async def test_opalco_fall_split_rejects_ambiguous_fragments(defect):
+    api = client()
+    api.host = "opalco.smarthub.coop"
+    left, right = report(FALL, 2), report(SECOND, 23)
+    before = left["data"]["ELECTRIC"][0]
+    after = right["data"]["ELECTRIC"][0]
+    points = after["series"][0]["data"]
+    if defect == "first_scope":
+        before["meters"][0]["accountNumber"] = "77"
+    elif defect == "second_scope":
+        after["serviceLocationNumber"] = "777"
+    elif defect == "meter":
+        after["meters"][0]["seriesId"] = after["series"][0]["name"] = "other"
+    elif defect == "unit":
+        after["series"][0]["unitOfMeasure"] = "USD"
+    elif defect == "missing_first":
+        before["series"][0]["data"].pop()
+    elif defect == "missing_second":
+        points.pop(0)
+    elif defect == "overlap":
+        points.insert(0, before["series"][0]["data"][0])
+    elif defect == "direction":
+        before["meters"][0]["flowDirection"] = "TOTAL"
+    elif defect == "duplicate":
+        points.insert(0, points[0])
+    else:
+        after["series"] = []
+
+    async def poll(method, path, *, json):
+        return left if json["endDateTime"] == int(SECOND.timestamp() * 1000) else right
+
+    api._request = AsyncMock(side_effect=poll)
+    with (
+        patch("custom_components.smarthub.api.asyncio.sleep", new_callable=AsyncMock),
+        pytest.raises(SmartHubDataError),
+    ):
+        await api.get_energy_data(LOC, HOURLY, FALL, FALL + DAY)
+    assert api._request.await_count <= 7
+
+
+@pytest.mark.parametrize(
+    ("tenant", "period", "start", "count"),
+    [
+        ("demo", HOURLY, FALL, 25),
+        ("opalco", DAILY, FALL, 1),
+        ("opalco", HOURLY, FALL + DAY, 24),
+        ("opalco", HOURLY, datetime(2024, 3, 10, tzinfo=PACIFIC), 23),
+    ],
+)
+async def test_only_opalco_hourly_fall_is_split(tenant, period, start, count):
+    api = client()
+    api.host = f"{tenant}.smarthub.coop"
+    api._request = AsyncMock(return_value=report(start, count, period=period))
+    result = await api.get_energy_data(LOC, period, start, start + DAY)
+    assert len(result["USAGE"]) == count
+    api._request.assert_awaited_once()
