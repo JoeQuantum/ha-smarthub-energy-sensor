@@ -39,6 +39,8 @@ def mock_config_entry():
 def mock_hass():
     """Create a mock Home Assistant instance."""
     hass = Mock(spec=HomeAssistant)
+    hass.config_entries = Mock()
+    hass.config_entries.async_entries.return_value = []
     hass.data = {}
     return hass
 

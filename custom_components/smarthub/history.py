@@ -5,14 +5,19 @@ from __future__ import annotations
 import asyncio
 import re
 from datetime import UTC, datetime, timedelta
-from math import isfinite
+from functools import partial
+from itertools import pairwise
+from math import isclose, isfinite
 
 from homeassistant.components.recorder import get_instance
-from homeassistant.components.recorder.models import StatisticMeanType
+from homeassistant.components.recorder.models import (
+    StatisticMeanType,
+    StatisticMetaData,
+)
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_last_statistics,
-    statistics_during_period,
+    get_metadata,
 )
 from homeassistant.util.unit_conversion import EnergyConverter
 
@@ -81,7 +86,7 @@ def window(data: dict, start: datetime, end: datetime, period: Aggregation) -> d
                 rows = [p for p in rows if p["reading_time"].date() != last.date()]
         if not rows or rows[0]["reading_time"].timestamp() != start.timestamp():
             raise SmartHubDataError("Missing beginning of report")
-        for prior, read in zip(rows, rows[1:]):
+        for prior, read in pairwise(rows):
             before = prior["reading_time"]
             expected = (
                 instant(before) + HOUR
@@ -122,7 +127,7 @@ def rebuild(
         if anchor.get("sum") is None or anchor.get("state") is None:
             raise SmartHubDataError("Missing recorder anchor")
         total = anchor["sum"] - anchor["state"]
-        if not isfinite(total):
+        if not isfinite(total) or total < 0 or anchor["state"] < 0:
             raise SmartHubDataError("Invalid anchor")
     result = []
     for point in points:
@@ -152,65 +157,128 @@ async def last_time(hass, stat: str) -> datetime | None:
     return instant(stats[stat][0]["start"])
 
 
+async def _tail(hass, stat: str, size: int) -> list[dict]:
+    """Read unconverted rows, newest first, including one possible predecessor."""
+    stats = await get_instance(hass).async_add_executor_job(
+        get_last_statistics, hass, size, stat, False, {"state", "sum"}
+    )
+    return stats.get(stat, [])
+
+
+async def recovery_range(hass, stat, period, zone):
+    """Do not require a provider to supply the day before the first saved day."""
+    # A full fall-back day can contain 25 rows. One more reaches the prior day.
+    rows = await _tail(hass, stat, 26 if period == Aggregation.HOURLY else 2)
+    if not rows:
+        return None, None
+    earliest = instant(rows[-1]["start"]).astimezone(zone)
+    return instant(rows[0]["start"]), earliest.replace(
+        hour=0, minute=0, second=0, microsecond=0, fold=0
+    )
+
+
+def _matches(rows, points):
+    """A correction may keep both the final timestamp and the final sum."""
+    if len(rows) < len(points):
+        return False
+    return all(
+        instant(row["start"]) == point["start"]
+        and all(
+            row.get(key) is not None
+            and isclose(row[key], point[key], rel_tol=1e-12, abs_tol=1e-10)
+            for key in ("state", "sum")
+        )
+        for row, point in zip(rows, reversed(points))
+    )
+
+
+def _prepare(pts, rows, period):
+    """Reject discontinuities at the boundary with the untouched prefix."""
+    if not rows:
+        return rebuild(pts, [], None)
+    start = instant(pts[0]["reading_time"])
+    overlap = [r for r in rows if instant(r["start"]) >= start]
+    if not overlap:
+        raise SmartHubDataError("Report does not overlap saved history")
+    prepared = rebuild(pts, overlap, rows[0]["start"])
+    if len(rows) > len(overlap):
+        prior = rows[len(overlap)]
+        expected = (
+            start - HOUR
+            if period == Aggregation.HOURLY
+            else instant(pts[0]["reading_time"] - DAY)
+        )
+        anchor = prepared[0]["sum"] - prepared[0]["state"]
+        if (
+            instant(prior["start"]) != expected
+            or prepared[0]["start"] != start
+            or prior.get("sum") is None
+            or not isclose(prior["sum"], anchor, rel_tol=1e-12, abs_tol=1e-10)
+        ):
+            raise SmartHubDataError("Inconsistent saved history boundary")
+    return prepared
+
+
 async def store_report(
     hass, account: str, location, period: Aggregation, data: dict
 ) -> None:
     """Prepare every replacement before queuing writes to Recorder."""
     rec = get_instance(hass)
     writes = []
-    for key in ("USAGE", "USAGE_RETURN", "COST_USD"):
-        if not data.get(key):
+    ids = {
+        key: series_id(account, location.id, period, key)
+        for key in ("USAGE", "USAGE_RETURN", "COST_USD")
+    }
+    saved = await rec.async_add_executor_job(
+        partial(get_metadata, hass, statistic_ids=set(ids.values()))
+    )
+    if ids["USAGE_RETURN"] in saved and not data.get("USAGE_RETURN"):
+        raise SmartHubDataError("Missing previously imported return register")
+    for key, stat in ids.items():
+        if not (pts := data.get(key)):
             continue
-        stat = series_id(account, location.id, period, key)
-        pts = data[key]
-        latest = await last_time(hass, stat)
-        existing = []
-        if latest is not None:
-            if latest < instant(pts[0]["reading_time"]) or latest > instant(
-                pts[-1]["reading_time"]
-            ):
-                if key == "COST_USD":
-                    continue
-                raise SmartHubDataError("Report does not overlap saved history")
-            previous = await rec.async_add_executor_job(
-                statistics_during_period,
-                hass,
-                instant(pts[0]["reading_time"]),
-                latest + HOUR,
-                {stat},
-                "hour",
-                None,
-                {"state", "sum"},
-            )
-            existing = previous.get(stat, [])
+        cost = key == "COST_USD"
+        unit = "USD" if cost else "kWh"
         try:
-            prepared = rebuild(pts, existing, latest)
+            if stat in saved:
+                meta = saved[stat][1]
+                if (
+                    meta["unit_of_measurement"] != unit
+                    or not meta["has_sum"]
+                    or meta["source"] != "smarthub"
+                ):
+                    raise SmartHubDataError("Incompatible saved statistics")
+            rows = await _tail(hass, stat, len(pts) + 1)
+            prepared = _prepare(pts, rows, period)
         except SmartHubDataError:
-            if key == "COST_USD":
+            if cost:
                 continue
             raise
-        cost = key == "COST_USD"
+        if _matches(rows, prepared):
+            continue
         label = {"USAGE": "Usage", "USAGE_RETURN": "Return", "COST_USD": "Cost"}[key]
-        metadata = dict(
+        metadata = StatisticMetaData(
             mean_type=StatisticMeanType.NONE,
             has_sum=True,
             name=f"SmartHub {period.label} {label} {account} / {location.id}",
             source="smarthub",
             statistic_id=stat,
             unit_class=None if cost else EnergyConverter.UNIT_CLASS,
-            unit_of_measurement="USD" if cost else "kWh",
+            unit_of_measurement=unit,
         )
         writes.append((metadata, prepared))
+    if not writes:
+        return
     for meta, points in writes:
         async_add_external_statistics(hass, meta, points)
     await rec.async_block_till_done()
-    # An empty queue can also mean Recorder has popped the last job and
-    # is still committing it. Never advance using an unconfirmed cursor.
+    # The queue can empty before the last commit. Verify every changed interval.
     for meta, points in writes:
         for delay in (0, 0.025, 0.1, 0.25, 0.5, 1.0):
             if delay:
                 await asyncio.sleep(delay)
-            if await last_time(hass, meta["statistic_id"]) == points[-1]["start"]:
+            rows = await _tail(hass, meta["statistic_id"], len(points))
+            if _matches(rows, points):
                 break
         else:
-            raise SmartHubDataError("Recorder did not confirm the latest interval")
+            raise SmartHubDataError("Recorder did not confirm imported intervals")

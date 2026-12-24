@@ -79,6 +79,8 @@ def _points(points, tz, mode, period, end=None):
             )
         row, minutes = by_hour[key]
         row["consumption"] += value
+        if not isfinite(row["consumption"]):
+            reject("Interval total overflow")
         minutes.append(stamp.minute)
     if period == "HOURLY":
         layouts = {tuple(m) for _, m in by_hour.values()}
@@ -103,7 +105,7 @@ def _streams(block, tz, period, end):
     groups = defaultdict(list)
     used = set()
     for meter in meters:
-        direction = meter.get("flowDirection", "FORWARD")
+        direction = meter.get("flowDirection", None if period else "FORWARD")
         name = meter["seriesId"]
         kind = {
             "RETURN": "export",
@@ -117,6 +119,9 @@ def _streams(block, tz, period, end):
         used.add(name)
         groups[kind].append((name, (indexed.get(name) or {}).get("data") or []))
 
+    if period and (not used or used != indexed.keys() or None in used or "" in used):
+        reject("Unmapped usage series")
+
     def get(kind):
         return groups[kind][0] if groups[kind] else (None, [])
 
@@ -127,6 +132,8 @@ def _streams(block, tz, period, end):
         (groups["forward"] and not forward) or (groups["export"] and not export)
     ):
         reject("Missing register data")
+    if period and groups["net"] and bool(groups["forward"]) != bool(groups["export"]):
+        reject("Incomplete directional pair alongside net register")
     if net and not (forward and export):
         incoming = _points(net, tz, "net_in", period, end)
         outgoing = _points(net, tz, "net_out", period, end)
@@ -175,6 +182,13 @@ def parse(data, zone, period=None, *, account=None, location=None, end=None):
             != "KWH"
         ):
             reject("Unexpected usage response scope or units")
+        if period:
+            for row in (*block.get("meters", []), *block.get("series", [])):
+                if (
+                    not matches(row)
+                    or str(row.get("unitOfMeasure", "KWH")).upper() != "KWH"
+                ):
+                    reject("Conflicting meter or series metadata")
         result = _streams(block, tz, period, end)
         if not result or period != "DAILY":
             return result
@@ -182,30 +196,41 @@ def parse(data, zone, period=None, *, account=None, location=None, end=None):
         if len(costs) == 1:
             cost = costs[0]
             # Some providers repeat the energy unit on a COST block. No implicit currency.
-            if (
-                matches(cost)
-                and str(cost.get("currencyCode") or cost.get("unitOfMeasure")).upper()
-                == "USD"
-                and str(cost.get("unitOfMeasure") or "USD").upper() == "USD"
-            ):
-                try:
-                    series = cost["series"]
-                    if len(series) == 1:
-                        money = _points(series[0]["data"], tz, "cost", period, end)
-                        if money and [p["raw_timestamp"] for p in money] == [
-                            p["raw_timestamp"] for p in result["USAGE"]
-                        ]:
-                            result["COST_USD"] = money
-                except (
-                    SmartHubDataError,
-                    KeyError,
-                    TypeError,
-                    ValueError,
-                    AttributeError,
-                    OverflowError,
-                    OSError,
+            try:
+                series = cost["series"]
+                if (
+                    not isinstance(series, list)
+                    or len(series) != 1
+                    or str(
+                        cost.get("currencyCode") or cost.get("unitOfMeasure")
+                    ).upper()
+                    != "USD"
                 ):
-                    pass
+                    return result
+                sources = (cost, series[0], *cost.get("meters", []))
+                labels = {
+                    str(row[key]).upper()
+                    for row in sources
+                    for key in ("currencyCode", "unitOfMeasure")
+                    if row.get(key) is not None
+                }
+                if labels != {"USD"} or not all(matches(row) for row in sources):
+                    return result
+                money = _points(series[0]["data"], tz, "cost", period, end)
+                if money and [p["raw_timestamp"] for p in money] == [
+                    p["raw_timestamp"] for p in result["USAGE"]
+                ]:
+                    result["COST_USD"] = money
+            except (
+                SmartHubDataError,
+                KeyError,
+                TypeError,
+                ValueError,
+                AttributeError,
+                OverflowError,
+                OSError,
+            ):
+                pass
         return result
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError):
         raise SmartHubDataError("Malformed usage response") from None

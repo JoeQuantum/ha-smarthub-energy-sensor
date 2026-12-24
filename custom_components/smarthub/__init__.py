@@ -10,7 +10,7 @@ from homeassistant.exceptions import (
 )
 
 from .api import SmartHubAPI
-from .const import DEFAULT_POLL_INTERVAL
+from .const import DEFAULT_POLL_INTERVAL, DOMAIN
 from .coordinator import SmartHubDataUpdateCoordinator
 from .exceptions import SmartHubAuthenticationError, SmartHubConfigError, SmartHubError
 
@@ -21,15 +21,16 @@ async def async_setup_entry(hass, entry):
     config = entry.data
     if not all(config.get(k) for k in ("email", "password", "account_id", "host")):
         raise ConfigEntryError("Incomplete SmartHub configuration")
+    # Old entries may predate unique IDs. Their statistic IDs omit the tenant.
+    account = str(config["account_id"]).strip()
+    if any(
+        other.entry_id != entry.entry_id
+        and str(other.data.get("account_id", "")).strip() == account
+        for other in hass.config_entries.async_entries(DOMAIN)
+    ):
+        raise ConfigEntryError("Duplicate SmartHub account number")
     try:
-        api = SmartHubAPI(
-            email=config["email"],
-            password=config["password"],
-            account_id=config["account_id"],
-            timezone=config.get("timezone", "GMT"),
-            mfa_totp=config.get("mfa_totp", ""),
-            host=config["host"],
-        )
+        api = await SmartHubAPI.async_from_config(hass, config)
     except (SmartHubConfigError, KeyError, ValueError):
         raise ConfigEntryError("Check SmartHub host and time zone") from None
     ready = False

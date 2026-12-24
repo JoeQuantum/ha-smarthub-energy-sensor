@@ -51,10 +51,16 @@ class SmartHubConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             try:
                 data["host"] = sanitize_host(data["host"])
                 data["account_id"] = data["account_id"].strip()
-                if not data["account_id"].isascii() or not data["account_id"].isdigit():
+                data["email"] = data["email"].strip()
+                if (
+                    not data["email"]
+                    or not data["password"]
+                    or not data["account_id"].isascii()
+                    or not data["account_id"].isdigit()
+                ):
                     raise SmartHubConfigError()
                 if old and (
-                    data["account_id"] != defaults["account_id"]
+                    data["account_id"] != str(defaults["account_id"]).strip()
                     or data["host"] != sanitize_host(defaults["host"])
                     or data["timezone"] != zone
                 ):
@@ -63,20 +69,13 @@ class SmartHubConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     # Upstream statistic IDs omit the tenant. Avoid two writers,
                     # including legacy entries with no unique ID.
                     if any(
-                        str(e.data.get("account_id")) == data["account_id"]
+                        str(e.data.get("account_id")).strip() == data["account_id"]
                         for e in self._async_current_entries()
                     ):
                         return self.async_abort(reason="already_configured")
                     await self.async_set_unique_id(data["account_id"])
                     self._abort_if_unique_id_configured()
-                hub = SmartHubAPI(
-                    data["email"],
-                    data["password"],
-                    data["account_id"],
-                    data["timezone"],
-                    data.get("mfa_totp", ""),
-                    data["host"],
-                )
+                hub = await SmartHubAPI.async_from_config(self.hass, data)
                 try:
                     await hub.get_token()
                     await hub.get_service_locations()
@@ -90,7 +89,7 @@ class SmartHubConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "cannot_connect"
             except AbortFlow:
                 raise
-            except Exception:
+            except Exception:  # noqa: BLE001 - prevent credential-bearing tracebacks
                 errors["base"] = "unknown"
             else:
                 if old:

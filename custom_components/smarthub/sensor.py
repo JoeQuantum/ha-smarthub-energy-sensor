@@ -1,8 +1,10 @@
 """Display the monthly summary separately from late-arriving statistics."""
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
+from homeassistant.core import callback
+from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .coordinator import SmartHubDataUpdateCoordinator
@@ -40,9 +42,32 @@ class SmartHubEntity(CoordinatorEntity):
 
 class Monthly(SmartHubEntity, SensorEntity):
     key = "monthly"
-    _attr_name = "Monthly usage"
+    _attr_translation_key = "monthly"
     _attr_device_class = SensorDeviceClass.ENERGY
     _attr_native_unit_of_measurement = "kWh"
+
+    async def async_added_to_hass(self):
+        """Expire the previous value at utility month rollover, even between polls."""
+        await super().async_added_to_hass()
+
+        @callback
+        def schedule():
+            now = datetime.now(self.coordinator.zone)
+            next_month = (now.replace(day=1) + timedelta(days=32)).replace(
+                day=1, hour=0, minute=0, second=0, microsecond=0
+            )
+            return async_track_point_in_utc_time(
+                self.hass, rollover, next_month.astimezone(UTC)
+            )
+
+        @callback
+        def rollover(_):
+            nonlocal cancel
+            self.async_write_ha_state()
+            cancel = schedule()
+
+        cancel = schedule()
+        self.async_on_remove(lambda: cancel())
 
     # This late billing summary must not become a second total-increasing series.
     @property
@@ -56,7 +81,7 @@ class Monthly(SmartHubEntity, SensorEntity):
 
 class LastInterval(SmartHubEntity, SensorEntity):
     key = "last_interval"
-    _attr_name = "Latest hourly interval"
+    _attr_translation_key = "last_interval"
     _attr_device_class = SensorDeviceClass.TIMESTAMP
 
     @property

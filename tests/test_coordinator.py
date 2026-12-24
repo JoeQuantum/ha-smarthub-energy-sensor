@@ -46,6 +46,7 @@ def mock_smarthub_api(hass) -> Generator[AsyncMock]:
     ) as mock_api:
 
         mock_api.timezone="UTC"
+        mock_api.zone = api.zone
         mock_api.parse_usage = api.parse_usage
         mock_api.get_service_locations.return_value = []
         mock_api.get_energy_data.return_value = {}

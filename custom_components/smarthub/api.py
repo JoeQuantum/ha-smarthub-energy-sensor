@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import aiohttp
 import pyotp
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.util.dt import async_get_time_zone
 
 from .const import DEFAULT_TIMEOUT, ELECTRIC_SERVICE, FALLBACK_SERVICES, Aggregation
 from .exceptions import (
@@ -19,7 +21,7 @@ from .exceptions import (
     SmartHubDataError,
 )
 from .exceptions import SmartHubError as SmartHubAPIError
-from .history import window
+from .history import series_id, window
 from .readings import parse
 from .utils import sanitize_host
 
@@ -47,21 +49,47 @@ class SmartHubAPI:
         mfa_totp,
         host,
         timeout=DEFAULT_TIMEOUT,
+        *,
+        hass=None,
+        zone=None,
     ):
         self.host = sanitize_host(host)
         self.email = email
         self.password = password
         self.account_id = str(account_id).strip()
         self.timezone = timezone
-        self.zone = ZoneInfo(timezone)
+        self.zone = zone or ZoneInfo(timezone)
+        self._hass = hass
         self.mfa_totp = mfa_totp
         self.timeout = timeout
         self.token = None
         self.primary_username = email
         self._session = None
-        self._totp_window = None
+        self._totp_windows = {}
         if not self.host or not self.account_id:
             raise SmartHubConfigError("Missing tenant or account")
+
+    @classmethod
+    async def async_from_config(cls, hass, config):
+        """Load the zone off the event loop and isolate cookies per client."""
+        timezone = config.get("timezone", "GMT")
+        if (zone := await async_get_time_zone(timezone)) is None:
+            raise SmartHubConfigError("Unknown utility time zone")
+        client = cls(
+            config["email"],
+            config["password"],
+            config["account_id"],
+            timezone,
+            config.get("mfa_totp", ""),
+            config["host"],
+            hass=hass,
+            zone=zone,
+        )
+        if client.mfa_totp:
+            # Validation and entry setup create different clients in quick succession.
+            # Keep only time steps, never the code or secret, across those clients.
+            client._totp_windows = hass.data.setdefault("smarthub_totp_windows", {})
+        return client
 
     def parse_usage(self, data, aggregation=None, location=None, *, end=None):
         return parse(
@@ -97,6 +125,8 @@ class SmartHubAPI:
             )
             for location_id, rows in summaries.items():
                 for row in rows:
+                    if row.get("serviceStatus", "ACTIVE") != "ACTIVE":
+                        continue
                     service = next(
                         (s for s in row.get("services", []) if s in electric), None
                     )
@@ -116,22 +146,40 @@ class SmartHubAPI:
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=self.timeout)
-            )
+            timeout = aiohttp.ClientTimeout(total=self.timeout)
+            if self._hass is None:
+                self._session = aiohttp.ClientSession(timeout=timeout)
+            else:
+                self._session = async_create_clientsession(
+                    self._hass, auto_cleanup=False, timeout=timeout
+                )
         return self._session
 
     async def close(self) -> None:
         if self._session is not None:
-            await self._session.close()
+            if self._hass is None:
+                await self._session.close()
+            else:
+                self._session.detach()
             self._session = None
         self.token = None
 
     async def _request(self, method, path, *, login=False, **kwargs):
+        """Renew a rejected bearer once, never retry a denied login or a 403."""
+        if not login and not self.token:
+            await self.get_token()
+        for attempt in range(2):
+            try:
+                return await self._send(method, path, login=login, **kwargs)
+            except SmartHubAuthenticationError as err:
+                self.token = None
+                if login or attempt or err.status != 401:
+                    raise
+                await self.get_token()
+
+    async def _send(self, method, path, *, login, **kwargs):
         headers = {"User-Agent": "HomeAssistant SmartHub Integration"}
         if not login:
-            if not self.token:
-                await self.get_token()
             headers.update(
                 {
                     "Authorization": f"Bearer {self.token}",
@@ -148,8 +196,9 @@ class SmartHubAPI:
                 **kwargs,
             ) as response:
                 if response.status in (401, 403):
-                    self.token = None
-                    raise SmartHubAuthenticationError("Authorization rejected")
+                    raise SmartHubAuthenticationError(
+                        "Authorization rejected", status=response.status
+                    )
                 if response.status != 200:
                     raise SmartHubConnectionError(f"SmartHub HTTP {response.status}")
                 return await response.json()
@@ -160,13 +209,16 @@ class SmartHubAPI:
         for attempt in range(2):
             auth = {"userId": self.email, "password": self.password}
             if self.mfa_totp:
+                key = (self.host, self.email.casefold())
                 now = time.time()
-                if int(now // 30) == self._totp_window or 30 - now % 30 < 5:
+                if int(now // 30) == self._totp_windows.get(key) or 30 - now % 30 < 5:
                     await asyncio.sleep(30 - now % 30 + 0.5)
                 now = time.time()
-                self._totp_window = int(now // 30)
+                self._totp_windows[key] = int(now // 30)
                 try:
-                    auth["twoFactorCode"] = pyotp.TOTP(self.mfa_totp).at(now)
+                    auth["twoFactorCode"] = pyotp.TOTP(self.mfa_totp).at(
+                        datetime.fromtimestamp(now, UTC)
+                    )
                 except (ValueError, TypeError):
                     raise SmartHubAuthenticationError(
                         "Invalid authenticator configuration"
@@ -193,12 +245,22 @@ class SmartHubAPI:
         try:
             if not isinstance(raw, list):
                 raise SmartHubDataError("Invalid location list")
-            found = self.parse_locations(raw)
+            found = self.parse_locations(
+                [row for row in raw if str(row.get("account")) == self.account_id]
+            )
             active = {x.id: x for x in found if x.account == self.account_id}
             if not active:
                 raise SmartHubConfigError(
                     "No active electricity location on selected account"
                 )
+            # Fail validation here instead of accepting a permanently unusable entry.
+            for location_id in active:
+                try:
+                    series_id(self.account_id, location_id, Aggregation.HOURLY)
+                except SmartHubDataError:
+                    raise SmartHubConfigError(
+                        "Unsupported service identifier"
+                    ) from None
             return list(active.values())
         except (TypeError, AttributeError, IndexError, KeyError):
             raise SmartHubDataError("Invalid location metadata") from None

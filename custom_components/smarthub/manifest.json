@@ -1,17 +1,25 @@
 {
   "domain": "smarthub",
   "name": "SmartHub Coop Energy",
+  "categories": [
+    "energy.meters_monitoring"
+  ],
   "codeowners": [
     "@JoeQuantum"
   ],
   "config_flow": true,
+  "connectivity": [
+    "cloud"
+  ],
   "dependencies": [
     "recorder"
   ],
   "documentation": "https://github.com/JoeQuantum/ha-smarthub-energy-sensor/tree/feature/validated-imports",
+  "integration_type": "service",
   "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/JoeQuantum/ha-smarthub-energy-sensor/issues",
   "requirements": [
     "pyotp==2.9.0"
   ],
-  "version": "2.3.0b1"
+  "version": "2.3.0rc1"
 }

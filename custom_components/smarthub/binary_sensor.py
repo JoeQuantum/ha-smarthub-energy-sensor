@@ -19,7 +19,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
 
 class Stale(SmartHubEntity, BinarySensorEntity):
     key = "stale"
-    _attr_name = "Usage data stale"
+    _attr_translation_key = "stale"
     _attr_device_class = BinarySensorDeviceClass.PROBLEM
 
     async def async_added_to_hass(self):

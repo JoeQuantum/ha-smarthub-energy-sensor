@@ -34,5 +34,20 @@
       "reconfigure_successful": "SmartHub settings updated.",
       "wrong_account": "Keep the original utility, time zone and account."
     }
+  },
+  "entity": {
+    "sensor": {
+      "monthly": {
+        "name": "Monthly usage"
+      },
+      "last_interval": {
+        "name": "Latest hourly interval"
+      }
+    },
+    "binary_sensor": {
+      "stale": {
+        "name": "Usage data stale"
+      }
+    }
   }
 }

@@ -42,3 +42,12 @@ Other industries ([#17](https://github.com/gagata/ha-smarthub-energy-sensor/issu
 - A one-day seed followed by two catch-up cycles produces 168 hourly rows and 168 kWh. A separate correction fixture replays an identical three-day window, adds one day and changes one hour by 2 kWh. Recorder ends with 96 rows and 98 kWh. A prefix-only rewrite is rejected.
 - The component ZIP loaded in temporary Home Assistant 2026.10.0 and 2026.11.1 instances with sockets disabled except local Unix sockets. The smoke test verified three entities, 48 hourly rows, two daily rows, matching 48 kWh totals and a successful unload. The full pytest suite ran on 2026.10.0. The available pytest helper was incompatible with 2026.11.1, so the smoke test uses HA directly.
 - Before considering a production release, compare multiple complete days to the provider portal, confirm interval boundaries and authorization renewal, observe delayed publication, and verify the Energy dashboard after restart. The separate statistics writes are queued per series. They are not an atomic database transaction. No live utility responses, customer identifiers or credentials are required to run these tests.
+
+## Candidate review, December 24, 2026 UTC
+
+The upstream HEAD and master remained at `6ba0d282c3917bb66a5ef1725bd6b4446061e13f`. GitHub returned 49 issues (16 open) and 40 PRs (9 open). The most recent issue and PR updates preceded the fork baseline `0e5a855`. No newly updated item required a change. The nine open patches were checked again.
+
+- Keep the bounded overlap from #88, with a floor at available history for short initial imports. Keep the service ownership checks from #78 and staged startup idea from #89. Avoid the location and address logging paths and the history migration in #76.
+- Retain #81, #83 and #84's local calendar and freshness behavior. Also schedule the monthly entity's state change at utility midnight. Preserve #82's complete directional pair priority. Fail closed on an incomplete pair combined with net.
+- The timing issue in #87 also spans separate client instances created during config validation and setup. Share the last time step per utility login within HA. The proposed icon files at `6462f30` contain JPEG data despite PNG filenames. They were excluded from the archive.
+- The [candidate notes](VALIDATION.md) supersede the beta test results for deployment decisions. No upstream changes were merged.

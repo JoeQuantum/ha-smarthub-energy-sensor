@@ -456,3 +456,383 @@ def test_reject_register_reuse():
     block["meters"].append({"seriesId": "a", "flowDirection": "RETURN"})
     with pytest.raises(SmartHubDataError):
         read(body)
+
+
+@pytest.mark.parametrize(
+    "group,field,value",
+    [
+        ("series", "unitOfMeasure", "WH"),
+        ("meters", "accountNumber", "99"),
+        ("series", "serviceLocationNumber", "999"),
+        ("meters", "timeFrame", "DAILY"),
+    ],
+)
+def test_nested_scope_conflicts(group, field, value):
+    body = report()
+    body["data"]["ELECTRIC"][0][group][0][field] = value
+    with pytest.raises(SmartHubDataError):
+        read(body)
+
+
+@pytest.mark.parametrize("defect", ["unmatched", "no_direction", "mixed_net"])
+def test_reject_uncertain_direction(defect):
+    body = report()
+    usage = body["data"]["ELECTRIC"][0]
+    if defect == "no_direction":
+        del usage["meters"][0]["flowDirection"]
+    else:
+        usage["series"].append({**usage["series"][0], "name": "b"})
+        if defect == "mixed_net":
+            usage["meters"].append({"seriesId": "b", "flowDirection": "NET"})
+    with pytest.raises(SmartHubDataError):
+        read(body)
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [("currencyCode", "CAD"), ("unitOfMeasure", "KWH"), ("accountNumber", "99")],
+)
+def test_nested_cost_conflict_preserves_energy(field, value):
+    body = report(n=2, step=DAY, period=DAILY)
+    block = body["data"]["ELECTRIC"][0]
+    cost = {
+        **block,
+        "type": "COST",
+        "unitOfMeasure": "USD",
+        "series": [{**block["series"][0], field: value}],
+    }
+    body["data"]["ELECTRIC"].append(cost)
+    result = read(body, DAILY)
+    assert len(result["USAGE"]) == 2
+    assert "COST_USD" not in result
+
+
+async def test_inactive_and_unrelated_locations():
+    api = client()
+    api.token = "synthetic"
+    api._request = AsyncMock(
+        return_value=[
+            {"account": "99", "serviceToServiceDescription": None},
+            {
+                "account": "42",
+                "serviceLocationToUserDataServiceLocationSummaries": {
+                    "123": [{"services": ["ELEC"], "serviceStatus": "ACTIVE"}],
+                    "456": [{"services": ["ELEC"], "serviceStatus": "INACTIVE"}],
+                },
+            },
+        ]
+    )
+    assert [loc.id for loc in await api.get_service_locations()] == ["123"]
+
+
+@pytest.mark.parametrize(
+    "statuses,logins", [([401, 200], 1), ([401, 401], 1), ([403], 0)]
+)
+async def test_bounded_bearer_renewal(statuses, logins, caplog):
+    api = client()
+    api.token = "expired"
+    session = MagicMock()
+    api._get_session = AsyncMock(return_value=session)
+
+    def response(status, body):
+        reply = MagicMock()
+        reply.__aenter__.return_value.status = status
+        reply.__aenter__.return_value.json = AsyncMock(return_value=body)
+        return reply
+
+    session.get.side_effect = [response(status, []) for status in statuses]
+    session.post.return_value = response(200, {"authorizationToken": "renewed"})
+    if statuses[-1] == 200:
+        assert await api._request("GET", "secured/user-data") == []
+        assert api.token == "renewed"
+    else:
+        with pytest.raises(SmartHubAuthenticationError):
+            await api._request("GET", "secured/user-data")
+        assert api.token is None
+    assert session.post.call_count == logins
+    assert session.get.call_count == len(statuses)
+    for call, bearer in zip(session.get.call_args_list, ["expired", "renewed"]):
+        assert call.kwargs["headers"]["Authorization"] == f"Bearer {bearer}"
+        assert bearer not in caplog.text
+
+
+async def test_totp_window_shared_across_flow_and_setup(hass):
+    api = client()
+    config = {
+        "account_id": "42",
+        "host": api.host,
+        "email": api.email,
+        "password": api.password,
+        "mfa_totp": "test-only",
+    }
+    with (
+        patch("custom_components.smarthub.api.time") as clock,
+        patch("custom_components.smarthub.api.asyncio.sleep") as sleep,
+        patch("custom_components.smarthub.api.pyotp.TOTP") as totp,
+        patch.object(
+            SmartHubAPI, "_request", return_value={"authorizationToken": "synthetic"}
+        ),
+    ):
+        clock.time.side_effect = [61, 61, 62, 90.5]
+        for _ in range(2):
+            hub = await SmartHubAPI.async_from_config(hass, config)
+            await hub.get_token()
+            await hub.close()
+        sleep.assert_awaited_once_with(28.5)
+        assert [c.args[0].timestamp() for c in totp.return_value.at.call_args_list] == [
+            61,
+            90.5,
+        ]
+
+
+async def test_private_session_lifetime(hass):
+    api = client()
+    config = {
+        "account_id": "42",
+        "host": api.host,
+        "email": api.email,
+        "password": api.password,
+    }
+    first = await SmartHubAPI.async_from_config(hass, config)
+    second = await SmartHubAPI.async_from_config(hass, config)
+    a = await first._get_session()
+    b = await second._get_session()
+    try:
+        assert a.cookie_jar is not b.cookie_jar
+        await first.close()
+        assert a.closed and not b.closed
+    finally:
+        await first.close()
+        await second.close()
+
+
+async def test_detect_failed_same_total_correction(hass):
+    """A missing Recorder write must not look like a successful correction."""
+    data = read(report())
+    await store_report(hass, "42", LOC, HOURLY, data)
+    with patch(
+        "custom_components.smarthub.history.async_add_external_statistics"
+    ) as write:
+        await store_report(hass, "42", LOC, HOURLY, data)
+        write.assert_not_called()
+        data["USAGE"][5]["consumption"] = 2
+        data["USAGE"][6]["consumption"] = 0
+        with pytest.raises(SmartHubDataError, match="did not confirm"):
+            await store_report(hass, "42", LOC, HOURLY, data)
+        write.assert_called_once()
+    await store_report(hass, "42", LOC, HOURLY, data)
+
+
+async def test_preserve_prior_return_history(hass):
+    await store_report(hass, "42", LOC, HOURLY, read(report(kind="NET")))
+    with pytest.raises(SmartHubDataError, match="return register"):
+        await store_report(hass, "42", LOC, HOURLY, read(report(n=48)))
+    assert await last_time(hass, series_id("42", LOC.id, HOURLY)) == START + DAY - HOUR
+
+
+@pytest.mark.parametrize("prior_sum", [5, -1, None])
+async def test_reject_inconsistent_prefix(hass, prior_sum):
+    data = read(report())
+    rows = [
+        {"start": START, "state": 1, "sum": 11},
+        {"start": START - HOUR, "state": 1, "sum": prior_sum},
+    ]
+    with (
+        patch("custom_components.smarthub.history._tail", return_value=rows),
+        patch(
+            "custom_components.smarthub.history.async_add_external_statistics"
+        ) as write,
+        pytest.raises(SmartHubDataError, match="history boundary"),
+    ):
+        await store_report(hass, "42", LOC, HOURLY, data)
+    write.assert_not_called()
+
+
+async def test_reject_negative_anchor(hass):
+    with (
+        patch(
+            "custom_components.smarthub.history._tail",
+            return_value=[{"start": START, "state": 1, "sum": 0}],
+        ),
+        pytest.raises(SmartHubDataError, match="Invalid anchor"),
+    ):
+        await store_report(hass, "42", LOC, HOURLY, read(report()))
+
+
+async def test_recovery_after_partial_batch_updates_latest(hass):
+    entry = MockConfigEntry(
+        domain="smarthub", data={"account_id": "42", "timezone": ZONE}
+    )
+    entry.add_to_hass(hass)
+    api = client()
+    c = SmartHubDataUpdateCoordinator(hass, api, 6 * HOUR, entry)
+    c.locations = [LOC]
+    c.data = await c._async_update_data()
+    initial = (
+        datetime.now(PACIFIC).replace(hour=0, minute=0, second=0, microsecond=0)
+        - 7 * DAY
+    )
+    api.get_energy_data = AsyncMock(
+        side_effect=[
+            read(report(initial)),
+            SmartHubDataError,
+            SmartHubDataError,
+            SmartHubDataError,
+        ]
+    )
+    result = await c._async_update_data()
+    assert result[LOC.id]["sync_failed"]
+    assert result[LOC.id]["last_reading_time"] == (initial.astimezone(UTC) + 23 * HOUR)
+    # Resume at the first day this account actually has, including after restart.
+    assert api.get_energy_data.await_args_list[1].kwargs["start_datetime"] == initial
+
+
+@pytest.mark.parametrize("month,day", [(3, 8), (11, 1)])
+async def test_daily_corrections_across_dst(hass, month, day):
+    start = datetime(2026, month, day, tzinfo=PACIFIC)
+    await store_report(
+        hass, "42", LOC, DAILY, read(report(start, 3, DAY, period=DAILY), DAILY)
+    )
+    data = read(report(start + DAY, 3, DAY, period=DAILY), DAILY)
+    data["USAGE"][0]["consumption"] = 3
+    await store_report(hass, "42", LOC, DAILY, data)
+    stat = series_id("42", LOC.id, DAILY)
+    stats = await get_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        start.astimezone(UTC),
+        None,
+        {stat},
+        "hour",
+        None,
+        {"change", "sum"},
+    )
+    assert [r["change"] for r in stats[stat]] == [1, 3, 1, 1]
+    assert stats[stat][-1]["sum"] == 6
+
+
+async def test_live_check_synthetic_mismatch_redacts_values(capsys):
+    from scripts.check_opalco import compare
+
+    api = client()
+    api.get_service_locations = AsyncMock(return_value=[LOC])
+    hourly = read(report(n=48))
+    daily = read(report(n=2, step=DAY, period=DAILY), DAILY)
+    for row in daily["USAGE"]:
+        row["consumption"] = 24
+    api.get_energy_data = AsyncMock(side_effect=[hourly, daily, hourly, daily])
+    assert await compare(api, START + 3 * DAY) == 0
+    daily["USAGE"][0]["consumption"] = 99.888
+    assert await compare(api, START + 3 * DAY) == 1
+    output = capsys.readouterr().out
+    assert "99.888" not in output and api.email not in output
+    assert "No verified USD series" in output
+
+
+async def test_duplicate_legacy_entries_refuse_setup(hass):
+    from homeassistant.exceptions import ConfigEntryError
+
+    from custom_components.smarthub import async_setup_entry
+
+    api = client()
+    config = {
+        "account_id": "42",
+        "host": api.host,
+        "email": api.email,
+        "password": api.password,
+    }
+    for tenant in ("one", "two"):
+        entry = MockConfigEntry(
+            domain="smarthub", data={**config, "host": f"{tenant}.smarthub.coop"}
+        )
+        entry.add_to_hass(hass)
+    with (
+        patch.object(SmartHubAPI, "get_token") as login,
+        pytest.raises(ConfigEntryError, match="Duplicate"),
+    ):
+        await async_setup_entry(hass, entry)
+    login.assert_not_awaited()
+
+
+def test_currency_on_meter_alone_is_not_cost_evidence():
+    body = report(n=2, step=DAY, period=DAILY)
+    block = body["data"]["ELECTRIC"][0]
+    cost = {**block, "type": "COST", "meters": [{"currencyCode": "USD"}]}
+    del cost["unitOfMeasure"]
+    body["data"]["ELECTRIC"].append(cost)
+    assert "COST_USD" not in read(body, DAILY)
+
+
+async def test_unsupported_service_id_rejected_during_discovery():
+    api = client()
+    api.token = "synthetic"
+    api._request = AsyncMock(
+        return_value=[
+            {
+                "account": "42",
+                "serviceLocationToUserDataServiceLocationSummaries": {
+                    "unsupported:location": [{"services": ["ELEC"]}]
+                },
+            }
+        ]
+    )
+    with pytest.raises(SmartHubConfigError, match="Unsupported service"):
+        await api.get_service_locations()
+
+
+async def test_reject_incompatible_saved_units(hass):
+    stat = series_id("42", LOC.id, HOURLY)
+    metadata = {
+        stat: (1, {"source": "smarthub", "has_sum": True, "unit_of_measurement": "Wh"})
+    }
+    with (
+        patch("custom_components.smarthub.history.get_metadata", return_value=metadata),
+        patch(
+            "custom_components.smarthub.history.async_add_external_statistics"
+        ) as write,
+        pytest.raises(SmartHubDataError, match="Incompatible saved"),
+    ):
+        await store_report(hass, "42", LOC, HOURLY, read(report()))
+    write.assert_not_called()
+
+
+async def test_monthly_expires_between_polls(hass):
+    entry = MockConfigEntry(
+        domain="smarthub",
+        data={
+            "account_id": "42",
+            "host": "demo.smarthub.coop",
+            "email": "demo@example.invalid",
+            "password": "test-only",
+            "timezone": ZONE,
+        },
+    )
+    entry.add_to_hass(hass)
+    end = datetime(2026, 3, 31, 23, 59, tzinfo=PACIFIC)
+    monthly = {"USAGE": [{"reading_time": end, "consumption": 55}]}
+    with (
+        patch.object(SmartHubAPI, "get_token"),
+        patch.object(SmartHubAPI, "get_service_locations", return_value=[LOC]),
+        patch.object(
+            SmartHubAPI,
+            "get_energy_data",
+            side_effect=[SmartHubDataError, SmartHubDataError, monthly],
+        ),
+        patch("custom_components.smarthub.sensor.datetime") as clock,
+        patch("custom_components.smarthub.coordinator.datetime") as poll_clock,
+        patch(
+            "custom_components.smarthub.sensor.async_track_point_in_utc_time"
+        ) as timer,
+    ):
+        clock.now.return_value = poll_clock.now.return_value = end
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        entity = "sensor.smarthub_123_monthly_usage"
+        assert float(hass.states.get(entity).state) == 55
+        _, rollover, when = timer.call_args.args
+        clock.now.return_value = end + timedelta(minutes=1)
+        assert when == clock.now.return_value.astimezone(UTC)
+        rollover(when)
+        assert hass.states.get(entity).state == "unknown"
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        timer.return_value.assert_called_once()

@@ -14,7 +14,11 @@ class SmartHubConnectionError(SmartHubError):
 
 
 class SmartHubAuthenticationError(SmartHubError):
-    """Authentication error."""
+    """Authentication error, optionally carrying the numeric HTTP status."""
+
+    def __init__(self, message="Authorization failed", *, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 class SmartHubDataError(SmartHubError):

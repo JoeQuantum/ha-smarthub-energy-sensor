@@ -1,0 +1,5 @@
+# The HA test helper patches habluetooth.util.recover_adapter. Match Core's pin.
+pytest-homeassistant-custom-component==0.13.375
+habluetooth==7.1.2
+pytest-socket==0.8.1
+pyotp==2.9.0

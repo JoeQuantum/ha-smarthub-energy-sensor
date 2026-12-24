@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import DEFAULT_STALE_HOURS, DOMAIN, Aggregation
-from .exceptions import SmartHubAuthenticationError, SmartHubError
-from .history import bounds, last_time, series_id, store_report
+from .exceptions import SmartHubAuthenticationError, SmartHubDataError, SmartHubError
+from .history import bounds, last_time, recovery_range, series_id, store_report
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,8 +25,8 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
             config_entry=config_entry,
         )
         self.api = api
-        self.account_id = str(config_entry.data["account_id"])
-        self.zone = ZoneInfo(config_entry.data.get("timezone", "GMT"))
+        self.account_id = str(config_entry.data["account_id"]).strip()
+        self.zone = api.zone
         self.lookback = int(config_entry.data.get("history_days", 7))
         self.stale_hours = int(
             config_entry.data.get("stale_hours", DEFAULT_STALE_HOURS)
@@ -37,14 +36,17 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
 
     async def _sync(self, loc, period, now):
         stat = series_id(self.account_id, loc.id, period)
-        latest = await last_time(self.hass, stat)
+        latest, floor = await recovery_range(self.hass, stat, period, self.zone)
         for _ in range(3):
             start, end = bounds(now, latest, period, self.lookback)
+            if floor is None:
+                floor = start
+            start = max(start, floor)
             report = await self.api.get_energy_data(
                 loc, period, start_datetime=start, end_datetime=end
             )
             if not report or not report.get("USAGE"):
-                return latest
+                raise SmartHubDataError("Empty report")
             await store_report(self.hass, self.account_id, loc, period, report)
             saved = await last_time(self.hass, stat)
             if (
@@ -116,6 +118,11 @@ class SmartHubDataUpdateCoordinator(DataUpdateCoordinator):
                     except SmartHubAuthenticationError:
                         raise
                     except SmartHubError:
+                        # A later window can fail after earlier windows committed.
+                        if period == Aggregation.HOURLY:
+                            row["last_reading_time"] = await last_time(
+                                self.hass, series_id(self.account_id, loc.id, period)
+                            )
                         row["sync_failed"] = True
                         _LOGGER.warning(
                             "SmartHub %s report unavailable or inconsistent. Retaining saved data",
