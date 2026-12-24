@@ -1,3 +1,11 @@
 __pycache__/
 *swp
 venv/
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+.env
+.env.*
+*.har
+*.log

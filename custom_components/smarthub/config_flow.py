@@ -1,126 +1,142 @@
-"""Simple config flow for SmartHub integration."""
+"""Validate the tenant and selected account before starting background imports."""
+
+import zoneinfo
+
 import voluptuous as vol
 from homeassistant import config_entries
-from .const import (
-  DOMAIN,
-  DEFAULT_POLL_INTERVAL,
-  CONF_EMAIL,
-  CONF_PASSWORD,
-  CONF_ACCOUNT_ID,
-  CONF_LOCATION_ID,
-  CONF_HOST,
-  CONF_POLL_INTERVAL,
-  CONF_TIMEZONE,
-  CONF_MFA_TOTP,
-  MIN_POLL_INTERVAL,
-  MAX_POLL_INTERVAL
-)
-from .api import SmartHubAPI
-from .exceptions import SmartHubAuthenticationError, SmartHubConnectionError
-
-from typing import Any
-from types import MappingProxyType
-import zoneinfo
-import logging
+from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.helpers.selector import (
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
-
     TextSelector,
     TextSelectorConfig,
-    TextSelectorType
+    TextSelectorType,
 )
 
-_LOGGER = logging.getLogger(__name__)
+from .api import SmartHubAPI
+from .const import (
+    DEFAULT_POLL_INTERVAL,
+    DEFAULT_STALE_HOURS,
+    DOMAIN,
+    MAX_POLL_INTERVAL,
+    MIN_POLL_INTERVAL,
+)
+from .exceptions import SmartHubAuthenticationError, SmartHubConfigError, SmartHubError
+from .utils import sanitize_host
+
 
 class SmartHubConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for SmartHub."""
-
     VERSION = 1
-    MINOR_VERSION = 1 # Updated to handle addition of TOTP, and TimeZone
+    MINOR_VERSION = 1
 
-    async def async_step_user(self, user_input=None) -> config_entries.ConfigFlowResult:
-        """Handle the initial step."""
+    async def async_step_reauth(self, entry_data):
+        return await self.async_step_user()
+
+    async def async_step_reconfigure(self, user_input=None):
+        return await self.async_step_user(user_input)
+
+    async def async_step_user(self, user_input=None):
         errors = {}
+        old = None
+        if self.source == config_entries.SOURCE_RECONFIGURE:
+            old = self._get_reconfigure_entry()
+        elif self.source == config_entries.SOURCE_REAUTH:
+            old = self._get_reauth_entry()
+        defaults = old.data if old else {}
+        zones = await self.hass.async_add_executor_job(zoneinfo.available_timezones)
+        zone = defaults.get("timezone", "GMT" if old else self.hass.config.time_zone)
         if user_input is not None:
+            data = dict(user_input)
             try:
-                await self._validate_input(user_input)
+                data["host"] = sanitize_host(data["host"])
+                data["account_id"] = data["account_id"].strip()
+                if not data["account_id"].isascii() or not data["account_id"].isdigit():
+                    raise SmartHubConfigError()
+                if old and (
+                    data["account_id"] != defaults["account_id"]
+                    or data["host"] != sanitize_host(defaults["host"])
+                    or data["timezone"] != zone
+                ):
+                    return self.async_abort(reason="wrong_account")
+                if not old:
+                    # Upstream statistic IDs omit the tenant. Avoid two writers,
+                    # including legacy entries with no unique ID.
+                    if any(
+                        str(e.data.get("account_id")) == data["account_id"]
+                        for e in self._async_current_entries()
+                    ):
+                        return self.async_abort(reason="already_configured")
+                    await self.async_set_unique_id(data["account_id"])
+                    self._abort_if_unique_id_configured()
+                hub = SmartHubAPI(
+                    data["email"],
+                    data["password"],
+                    data["account_id"],
+                    data["timezone"],
+                    data.get("mfa_totp", ""),
+                    data["host"],
+                )
+                try:
+                    await hub.get_token()
+                    await hub.get_service_locations()
+                finally:
+                    await hub.close()
             except SmartHubAuthenticationError:
                 errors["base"] = "invalid_auth"
-            except SmartHubConnectionError:
+            except (SmartHubConfigError, KeyError, ValueError):
+                errors["base"] = "invalid_input"
+            except SmartHubError:
                 errors["base"] = "cannot_connect"
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Unexpected exception")
+            except AbortFlow:
+                raise
+            except Exception:
                 errors["base"] = "unknown"
             else:
-                if self.source == config_entries.SOURCE_RECONFIGURE:
+                if old:
                     return self.async_update_reload_and_abort(
-                        self._get_reconfigure_entry(), data_updates=user_input
+                        old,
+                        data={**defaults, **data, "mfa_totp": data.get("mfa_totp", "")},
                     )
-                # else - create a new entry
-                return self.async_create_entry(
-                    title="SmartHub",
-                    data=user_input,
-                )
-
-        schema_values: dict[str, Any] | MappingProxyType[str, Any] = {}
-        if self.source == config_entries.SOURCE_RECONFIGURE:
-            schema_values = self._get_reconfigure_entry().data
-
-        timezones = await self.hass.async_add_executor_job(
-                zoneinfo.available_timezones
-            )
+                return self.async_create_entry(title="SmartHub", data=data)
+        secret = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
         schema = vol.Schema(
             {
-               vol.Required(CONF_EMAIL): str,
-               vol.Required(CONF_PASSWORD): str,
-               vol.Required(CONF_ACCOUNT_ID): str,
-               vol.Required(CONF_HOST): str,
-               vol.Required(CONF_TIMEZONE, default="GMT"): SelectSelector(
-                SelectSelectorConfig(
-                  options=list(timezones), mode=SelectSelectorMode.DROPDOWN, sort=True
-                )
-               ),
-               vol.Optional(CONF_MFA_TOTP): TextSelector(
-                 TextSelectorConfig(
-                   type=TextSelectorType.PASSWORD
-                 )
-               ),
-               vol.Required(CONF_POLL_INTERVAL, default=DEFAULT_POLL_INTERVAL): vol.All(vol.Coerce(int), vol.Range(min=MIN_POLL_INTERVAL, max=MAX_POLL_INTERVAL)),
+                vol.Required("email"): str,
+                vol.Required("password"): secret,
+                vol.Required("account_id"): str,
+                vol.Required("host"): str,
+                vol.Required(
+                    "timezone", default=zone if zone in zones else "GMT"
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=sorted(zones), mode=SelectSelectorMode.DROPDOWN
+                    )
+                ),
+                vol.Optional("mfa_totp"): secret,
+                vol.Required(
+                    "poll_interval",
+                    default=defaults.get("poll_interval") or DEFAULT_POLL_INTERVAL,
+                ): vol.All(
+                    vol.Coerce(int),
+                    vol.Range(min=MIN_POLL_INTERVAL, max=MAX_POLL_INTERVAL),
+                ),
+                vol.Required(
+                    "history_days", default=defaults.get("history_days", 7)
+                ): vol.All(vol.Coerce(int), vol.Range(min=2, max=90)),
+                vol.Required(
+                    "stale_hours",
+                    default=defaults.get("stale_hours", DEFAULT_STALE_HOURS),
+                ): vol.All(vol.Coerce(int), vol.Range(min=2, max=168)),
             }
         )
-
-        # Show basic form
+        safe = {
+            key: defaults[key]
+            for key in ("email", "account_id", "host")
+            if key in defaults
+        }
         return self.async_show_form(
             step_id="user",
-            data_schema=self.add_suggested_values_to_schema(
-                schema,
-                schema_values,
-            ),
-            errors=errors
+            data_schema=self.add_suggested_values_to_schema(schema, safe),
+            errors=errors,
         )
-
-    async def _validate_input(self, data: dict[str, Any]) -> None:
-        """Validate the user input allows us to connect.
-
-        Data has the keys from the schema with values provided by the user.
-        """
-        hub = SmartHubAPI(
-            email=data["email"],
-            password=data["password"],
-            account_id=data["account_id"],
-            timezone=data["timezone"],
-            mfa_totp=data.get("mfa_totp", ""),
-            host=data["host"],
-        )
-
-        try:
-            await hub.get_token()
-        finally:
-            await hub.close()
-
-
-    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> config_entries.ConfigFlowResult:
-        """Handle a reconfiguration config flow initialized by the user."""
-        return await self.async_step_user(user_input)

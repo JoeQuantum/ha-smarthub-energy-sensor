@@ -9,23 +9,30 @@
           "account_id": "Account ID",
           "host": "SmartHub Host",
           "timezone": "Timezone for power company",
-          "mfa_totp": "MFA TOTP Seed"
+          "mfa_totp": "MFA TOTP Seed",
+          "poll_interval": "Refresh interval in minutes",
+          "history_days": "Initial history in days",
+          "stale_hours": "Stale data threshold in hours"
         },
-        "data_description" : {
-          "host": "e.g XXXXXX.smarthub.coop",
-          "timezone": "Timezone for power company",
-          "mfa_totp": "MFA TOTP Seed - only required if using MFA"
+        "data_description": {
+          "host": "Enter your utility’s hostname, such as example.smarthub.coop.",
+          "timezone": "Use the utility’s local time zone. Changing it requires a new history.",
+          "mfa_totp": "Optional authenticator seed. Leave blank if unused. Credentials are stored with the integration.",
+          "history_days": "Start with seven days. Older readings load in bounded batches."
         }
       }
     },
     "error": {
       "cannot_connect": "Failed to connect to SmartHub. Please check your host and network connection.",
       "invalid_auth": "Invalid credentials. Please check your email and password.",
-      "invalid_input": "Invalid input provided. Please check all fields.",
+      "invalid_input": "Check the utility hostname, account number and time zone.",
       "unknown": "Unexpected error occurred. Please check the logs."
     },
     "abort": {
-      "already_configured": "SmartHub integration is already configured for this account and host."
+      "already_configured": "SmartHub integration is already configured for this account number.",
+      "reauth_successful": "SmartHub credentials updated.",
+      "reconfigure_successful": "SmartHub settings updated.",
+      "wrong_account": "Keep the original utility, time zone and account."
     }
   }
 }

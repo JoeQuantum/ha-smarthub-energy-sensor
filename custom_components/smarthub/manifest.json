@@ -2,17 +2,16 @@
   "domain": "smarthub",
   "name": "SmartHub Coop Energy",
   "codeowners": [
-    "@gagata"
+    "@JoeQuantum"
   ],
   "config_flow": true,
   "dependencies": [
     "recorder"
   ],
-  "documentation": "https://github.com/gagata/ha-smarthub-energy-sensor",
+  "documentation": "https://github.com/JoeQuantum/ha-smarthub-energy-sensor/tree/feature/validated-imports",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/gagata/ha-smarthub-energy-sensor/issues",
   "requirements": [
-    "pyotp"
+    "pyotp==2.9.0"
   ],
-  "version": "2.2.0"
+  "version": "2.3.0b1"
 }
