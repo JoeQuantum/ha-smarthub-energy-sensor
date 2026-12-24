@@ -21,39 +21,27 @@ jobs:
 
       - name: Determine Version
         id: validate
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          VERSION="${{ inputs.version }}"
-          
           if [ -z "$VERSION" ]; then
-            echo "No version provided. Fetching latest tag..."
             VERSION=$(git describe --tags --abbrev=0)
-            echo "Found latest tag: $VERSION"
           fi
-          
-          # Ensure version ends with -alpha
-          if [[ "$VERSION" != *"-alpha" ]]; then
-            echo "Error: Version to promote ($VERSION) must end with -alpha"
+          if [[ ! "$VERSION" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)-alpha$ ]]; then
+            echo "Expected an alpha tag such as v2.2.1-alpha"
             exit 1
           fi
-          
-          # Strip 'v' prefix if present for consistency
-          CLEAN_VERSION="${VERSION#v}"
-          
-          # Strip -alpha to get the final version
-          FINAL_VERSION="${CLEAN_VERSION%-alpha}"
-          
-          echo "FINAL_VERSION=$FINAL_VERSION" >> $GITHUB_ENV
-          echo "Promoting $VERSION to $FINAL_VERSION"
+          echo "FINAL_VERSION=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
 
       - name: Update Manifest
         run: |
           # Update manifest using the shared script (overwrites version, no search-replace)
-          python3 .github/scripts/bump_version.py --set-version "${{ env.FINAL_VERSION }}" --write
+          python3 .github/scripts/bump_version.py --set-version "$FINAL_VERSION" --write
           
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add custom_components/smarthub/manifest.json
-          git commit -m "chore: promote to ${{ env.FINAL_VERSION }}"
+          git commit -m "chore: promote to $FINAL_VERSION"
           git push
 
       - name: Create Release
